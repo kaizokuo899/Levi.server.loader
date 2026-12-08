@@ -1,0 +1,1 @@
+{  "name": "levi-line-sender-web",  "version": "1.0.0",  "description": "LEVI Line-by-Line Group & DM WhatsApp Web Engine",  "main": "server.js",  "scripts": {    "start": "node server.js"  },  "dependencies": {    "@hapi/boom": "^10.0.1",    "@whiskeysockets/baileys": "^6.7.16",    "express": "^4.21.2",    "pino": "^9.6.0",    "socket.io": "^4.8.1"  }}
