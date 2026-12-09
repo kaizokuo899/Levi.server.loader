@@ -4,6 +4,8 @@ const { Server } = require('socket.io');
 const path = require('path');
 const fs = require('fs');
 const pino = require('pino');
+const baileys = require('baileys');
+
 const {
   default: makeWASocket,
   useMultiFileAuthState,
@@ -12,7 +14,18 @@ const {
   fetchLatestBaileysVersion,
   Browsers,
   makeCacheableSignalKeyStore
-} = require('@whiskeysockets/baileys');
+} = baileys;
+
+const normalizeJid =
+  typeof baileys.jidNormalizedUser === 'function'
+    ? baileys.jidNormalizedUser
+    : (jid) => {
+        const raw = String(jid || '').trim();
+        if (!raw) return '';
+        const [userPart, domainPart] = raw.split('@');
+        const cleanUser = String(userPart || '').split(':')[0];
+        return domainPart ? `${cleanUser}@${domainPart}` : cleanUser;
+      };
 
 const app = express();
 const server = http.createServer(app);
@@ -20,9 +33,11 @@ const io = new Server(server);
 
 const SESSION_DIR = process.env.SESSION_DIR || 'auth';
 const STATE_FILE = 'loop_state.json';
-const MIN_CUSTOM_DELAY = 500; // minimum 0.5s (500ms) safety guard against 0/negative values
+const MIN_CUSTOM_DELAY = 500;
 
-if (!fs.existsSync(SESSION_DIR)) fs.mkdirSync(SESSION_DIR, { recursive: true });
+if (!fs.existsSync(SESSION_DIR)) {
+  fs.mkdirSync(SESSION_DIR, { recursive: true });
+}
 
 app.use(express.static(path.join(__dirname, 'public')));
 app.use(express.json());
@@ -38,10 +53,16 @@ app.get('/health', (req, res) => {
 const normalizeNum = (v) => String(v || '').replace(/\D/g, '');
 const jidKey = (jid) => String(jid || '').split('@')[0].split(':')[0];
 
+function parseQuoteList(raw) {
+  return String(raw || '')
+    .split(/['\r\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
 function parseCustomDelayMs(rawDelay, fallbackMs = 5000) {
   const num = Number(rawDelay);
   if (!Number.isFinite(num) || num <= 0) return fallbackMs;
-  // Agar value 120 se chhoti hai toh usse seconds samajh kar ms mein convert karo (jaise 3 -> 3000ms, 1.5 -> 1500ms)
   const ms = num <= 120 ? Math.round(num * 1000) : Math.round(num);
   return Math.max(MIN_CUSTOM_DELAY, ms);
 }
@@ -66,20 +87,25 @@ function saveStateToDisk() {
   try {
     const payload = {
       lines: savedLines,
-      gcJob: gcJob ? {
-        active: gcJob.active,
-        rawTarget: gcJob.rawTarget,
-        groupJid: gcJob.groupJid,
-        tagNumber: gcJob.tagNumber,
-        delayMs: gcJob.delayMs,
-        index: gcJob.index
-      } : null,
-      dmJob: dmJob ? {
-        active: dmJob.active,
-        dmJid: dmJob.dmJid,
-        delayMs: dmJob.delayMs,
-        index: dmJob.index
-      } : null
+      gcJob: gcJob
+        ? {
+            active: gcJob.active,
+            rawTarget: gcJob.rawTarget,
+            groupJid: gcJob.groupJid,
+            tagNumbers: gcJob.tagNumbers,
+            delayMs: gcJob.delayMs,
+            lineIndex: gcJob.lineIndex
+          }
+        : null,
+      dmJob: dmJob
+        ? {
+            active: dmJob.active,
+            dmJids: dmJob.dmJids,
+            delayMs: dmJob.delayMs,
+            lineIndex: dmJob.lineIndex,
+            targetIndex: dmJob.targetIndex
+          }
+        : null
     };
     fs.writeFileSync(STATE_FILE, JSON.stringify(payload, null, 2));
   } catch {}
@@ -88,25 +114,30 @@ function saveStateToDisk() {
 const persisted = loadSavedState();
 let savedLines = Array.isArray(persisted?.lines) ? persisted.lines : [];
 
-let gcJob = persisted?.gcJob?.active ? {
-  active: true,
-  rawTarget: persisted.gcJob.rawTarget,
-  groupJid: persisted.gcJob.groupJid,
-  tagNumber: persisted.gcJob.tagNumber || '',
-  delayMs: parseCustomDelayMs(persisted.gcJob.delayMs, 5000),
-  index: persisted.gcJob.index || 0,
-  timer: null,
-  busy: false
-} : null;
+let gcJob = persisted?.gcJob?.active
+  ? {
+      active: true,
+      rawTarget: persisted.gcJob.rawTarget || '',
+      groupJid: persisted.gcJob.groupJid || null,
+      tagNumbers: Array.isArray(persisted.gcJob.tagNumbers) ? persisted.gcJob.tagNumbers : [],
+      delayMs: parseCustomDelayMs(persisted.gcJob.delayMs, 5000),
+      lineIndex: persisted.gcJob.lineIndex || 0,
+      timer: null,
+      busy: false
+    }
+  : null;
 
-let dmJob = persisted?.dmJob?.active ? {
-  active: true,
-  dmJid: persisted.dmJob.dmJid,
-  delayMs: parseCustomDelayMs(persisted.dmJob.delayMs, 5000),
-  index: persisted.dmJob.index || 0,
-  timer: null,
-  busy: false
-} : null;
+let dmJob = persisted?.dmJob?.active
+  ? {
+      active: true,
+      dmJids: Array.isArray(persisted.dmJob.dmJids) ? persisted.dmJob.dmJids : [],
+      delayMs: parseCustomDelayMs(persisted.dmJob.delayMs, 5000),
+      lineIndex: persisted.dmJob.lineIndex || 0,
+      targetIndex: persisted.dmJob.targetIndex || 0,
+      timer: null,
+      busy: false
+    }
+  : null;
 
 let appState = {
   status: 'Offline',
@@ -114,6 +145,7 @@ let appState = {
   lineCount: savedLines.length,
   gcRunning: Boolean(gcJob?.active),
   dmRunning: Boolean(dmJob?.active),
+  dmTargetCount: dmJob?.dmJids?.length || 0,
   gcDelayMs: gcJob?.delayMs || 5000,
   dmDelayMs: dmJob?.delayMs || 5000
 };
@@ -122,6 +154,7 @@ function broadcastState() {
   appState.lineCount = savedLines.length;
   appState.gcRunning = Boolean(gcJob?.active);
   appState.dmRunning = Boolean(dmJob?.active);
+  appState.dmTargetCount = dmJob?.dmJids?.length || 0;
   appState.gcDelayMs = gcJob?.delayMs || appState.gcDelayMs || 5000;
   appState.dmDelayMs = dmJob?.delayMs || appState.dmDelayMs || 5000;
   io.emit('status_update', appState);
@@ -135,22 +168,123 @@ async function resolveGroupJid(rawTarget) {
   const input = String(rawTarget || '').trim();
   if (!input) return null;
 
-  if (input.endsWith('@g.us')) {
-    return input;
-  }
+  const jidMatch = input.match(/(\d{6,}-?\d*@g\.us)/);
+  if (jidMatch) return jidMatch[1];
+  if (input.endsWith('@g.us')) return input;
 
-  const inviteMatch = input.match(/chat\.whatsapp\.com\/([A-Za-z0-9_-]+)/);
+  const inviteMatch = input.match(
+    /(?:https?:\/\/)?(?:chat\.whatsapp\.com|whatsapp\.com\/invite)\/([A-Za-z0-9_-]{6,})/
+  );
   if (inviteMatch && sock) {
     const code = inviteMatch[1];
     try {
       const info = await sock.groupGetInviteInfo(code);
       if (info?.id) return info.id;
-    } catch {
+    } catch {}
+
+    try {
       const joinedId = await sock.groupAcceptInvite(code);
       if (joinedId) return joinedId;
+    } catch {}
+
+    try {
+      const groups = await sock.groupFetchAllParticipating();
+      const matched = Object.values(groups || {}).find(
+        (g) => String(g?.subject || '').toLowerCase() === input.toLowerCase()
+      );
+      if (matched?.id) return matched.id;
+    } catch {}
+  }
+
+  return null;
+}
+
+async function buildGroupMentions(groupJid, rawTagInputs) {
+  const cleanNums = (Array.isArray(rawTagInputs) ? rawTagInputs : [])
+    .map(normalizeNum)
+    .filter((n) => n.length >= 7);
+
+  if (!cleanNums.length) return { tagText: '', mentions: [], matchedCount: 0, details: [] };
+
+  let participants = [];
+  try {
+    const meta = await sock.groupMetadata(groupJid);
+    participants = Array.isArray(meta?.participants) ? meta.participants : [];
+  } catch (err) {
+    logEvent('error', `[GROUP META ERR] ${err.message}`);
+  }
+
+  const mentions = [];
+  const tagLabels = [];
+  const details = [];
+  let matchedCount = 0;
+
+  for (const num of cleanNums) {
+    let matchedParticipant = null;
+
+    for (const p of participants) {
+      const candidates = [p?.jid, p?.id, p?.lid, p?.phoneNumber].filter(Boolean);
+      const hit = candidates.some((c) => {
+        const key = jidKey(c);
+        return (
+          key === num ||
+          (key.length >= 7 && num.endsWith(key)) ||
+          (num.length >= 7 && key.endsWith(num))
+        );
+      });
+      if (hit) {
+        matchedParticipant = p;
+        break;
+      }
+    }
+
+    if (!matchedParticipant && typeof sock?.onWhatsApp === 'function') {
+      try {
+        const [waCheck] = await sock.onWhatsApp(num);
+        if (waCheck?.exists && waCheck?.jid) {
+          const foundInGc = participants.find((p) => {
+            const pId = normalizeJid(p?.jid || p?.id || '');
+            const waId = normalizeJid(waCheck.jid);
+            return pId && waId && pId === waId;
+          });
+          if (foundInGc) {
+            matchedParticipant = foundInGc;
+          }
+        }
+      } catch {}
+    }
+
+    if (matchedParticipant) {
+      matchedCount += 1;
+      const exactJid =
+        matchedParticipant?.lid || matchedParticipant?.jid || matchedParticipant?.id;
+      const mentionTarget = exactJid.endsWith('@lid')
+        ? exactJid
+        : normalizeJid(exactJid);
+      const handleText = `@${jidKey(mentionTarget)}`;
+
+      if (!mentions.includes(mentionTarget)) {
+        mentions.push(mentionTarget);
+      }
+      tagLabels.push(handleText);
+      details.push(`${num}->${handleText}`);
+    } else {
+      const fallbackJid = `${num}@s.whatsapp.net`;
+      const handleText = `@${num}`;
+      if (!mentions.includes(fallbackJid)) {
+        mentions.push(fallbackJid);
+      }
+      tagLabels.push(handleText);
+      details.push(`${num}->UNMATCHED`);
     }
   }
-  return null;
+
+  return {
+    tagText: tagLabels.join(' '),
+    mentions,
+    matchedCount,
+    details
+  };
 }
 
 async function sendLineWithCustomGap(targetJid, text, mentions = [], customDelayMs = 5000) {
@@ -163,7 +297,7 @@ async function sendLineWithCustomGap(targetJid, text, mentions = [], customDelay
     await sock.sendMessage(targetJid, mentions.length ? { text, mentions } : { text });
     return true;
   } catch (err) {
-    logEvent('error', `⚠️ Send error: ${err.message}`);
+    logEvent('error', `[SEND ERROR] ${err.message}`);
     return false;
   }
 }
@@ -179,28 +313,38 @@ function runGcInterval() {
 
     gcJob.busy = true;
     try {
-      if (!gcJob.groupJid) {
+      if (!gcJob.groupJid && gcJob.rawTarget) {
         gcJob.groupJid = await resolveGroupJid(gcJob.rawTarget);
         saveStateToDisk();
       }
       if (!gcJob.groupJid) {
-        logEvent('error', '❌ Invalid Group Link/JID — waiting for valid link.');
+        logEvent('error', '[GC] Invalid Group Link or JID.');
         return;
       }
 
-      const line = savedLines[gcJob.index % savedLines.length];
-      gcJob.index = (gcJob.index + 1) % savedLines.length;
+      const line = savedLines[gcJob.lineIndex % savedLines.length];
+      const currentLineNum = (gcJob.lineIndex % savedLines.length) + 1;
+      gcJob.lineIndex = (gcJob.lineIndex + 1) % savedLines.length;
       saveStateToDisk();
 
-      const tagDigits = normalizeNum(gcJob.tagNumber);
-      if (tagDigits.length >= 10) {
-        const tagJid = `${tagDigits}@s.whatsapp.net`;
-        const finalMsg = `@${tagDigits} ${line}`;
-        const sent = await sendLineWithCustomGap(gcJob.groupJid, finalMsg, [tagJid], gcJob.delayMs);
-        if (sent) logEvent('success', `📤 [GC @${gcJob.delayMs}ms] Tagged line #${gcJob.index || savedLines.length}`);
+      const { tagText, mentions, details } = await buildGroupMentions(
+        gcJob.groupJid,
+        gcJob.tagNumbers
+      );
+      if (mentions.length > 0) {
+        const finalMsg = `${tagText} ${line}`;
+        const sent = await sendLineWithCustomGap(gcJob.groupJid, finalMsg, mentions, gcJob.delayMs);
+        if (sent) {
+          logEvent(
+            'success',
+            `[GC @${gcJob.delayMs}ms] Line #${currentLineNum} | ${details.join(', ')}`
+          );
+        }
       } else {
         const sent = await sendLineWithCustomGap(gcJob.groupJid, line, [], gcJob.delayMs);
-        if (sent) logEvent('success', `📤 [GC @${gcJob.delayMs}ms] Line #${gcJob.index || savedLines.length}`);
+        if (sent) {
+          logEvent('success', `[GC @${gcJob.delayMs}ms] Line #${currentLineNum} sent`);
+        }
       }
     } finally {
       gcJob.busy = false;
@@ -216,15 +360,22 @@ function runDmInterval() {
     if (!dmJob || !dmJob.active || dmJob.busy) return;
     if (!sock || appState.status !== 'Online') return;
     if (!savedLines.length) return;
+    if (!dmJob.dmJids.length) return;
 
     dmJob.busy = true;
     try {
-      const line = savedLines[dmJob.index % savedLines.length];
-      dmJob.index = (dmJob.index + 1) % savedLines.length;
+      const targetJid = dmJob.dmJids[dmJob.targetIndex % dmJob.dmJids.length];
+      dmJob.targetIndex = (dmJob.targetIndex + 1) % dmJob.dmJids.length;
+
+      const line = savedLines[dmJob.lineIndex % savedLines.length];
+      const currentLineNum = (dmJob.lineIndex % savedLines.length) + 1;
+      dmJob.lineIndex = (dmJob.lineIndex + 1) % savedLines.length;
       saveStateToDisk();
 
-      const sent = await sendLineWithCustomGap(dmJob.dmJid, line, [], dmJob.delayMs);
-      if (sent) logEvent('success', `📤 [DM @${dmJob.delayMs}ms] Line #${dmJob.index || savedLines.length}`);
+      const sent = await sendLineWithCustomGap(targetJid, line, [], dmJob.delayMs);
+      if (sent) {
+        logEvent('success', `[DM @${dmJob.delayMs}ms] Line #${currentLineNum} -> ${jidKey(targetJid)}`);
+      }
     } finally {
       dmJob.busy = false;
     }
@@ -258,17 +409,22 @@ async function connectWhatsApp(phone = null) {
     let pairAsked = false;
 
     sock.ev.on('connection.update', async ({ connection, lastDisconnect }) => {
-      if (!state.creds.registered && !pairAsked && pendingPhone && (connection === 'connecting' || connection === 'open' || !connection)) {
+      if (
+        !state.creds.registered &&
+        !pairAsked &&
+        pendingPhone &&
+        (connection === 'connecting' || connection === 'open' || !connection)
+      ) {
         pairAsked = true;
         try {
           await delay(3000);
           let code = await sock.requestPairingCode(pendingPhone);
           code = code?.match(/.{1,4}/g)?.join('-') || code;
-          logEvent('success', `🔑 Pairing code ready for +${pendingPhone}`);
+          logEvent('success', `[PAIRING] Code ready for +${pendingPhone}.`);
           io.emit('pairing_code', code);
         } catch (err) {
           pairAsked = false;
-          logEvent('error', `❌ Pairing failed: ${err.message}`);
+          logEvent('error', `[PAIRING FAILED] ${err.message}`);
         }
       }
 
@@ -279,14 +435,14 @@ async function connectWhatsApp(phone = null) {
         appState.status = 'Online';
         appState.connectedNumber = num;
         broadcastState();
-        logEvent('success', `🟢 WhatsApp Online (+${num})`);
+        logEvent('success', `[ONLINE] Connected (+${num}).`);
 
         if (gcJob?.active) {
-          logEvent('info', `🔄 Resuming locked Group loop (${gcJob.delayMs}ms)...`);
+          logEvent('info', `[GC] Resuming loop (${gcJob.delayMs}ms).`);
           runGcInterval();
         }
         if (dmJob?.active) {
-          logEvent('info', `🔄 Resuming DM loop (${dmJob.delayMs}ms)...`);
+          logEvent('info', `[DM] Resuming loop (${dmJob.delayMs}ms).`);
           runDmInterval();
         }
       }
@@ -298,20 +454,20 @@ async function connectWhatsApp(phone = null) {
         appState.status = 'Offline';
         appState.connectedNumber = 'Not Connected';
         broadcastState();
-        logEvent('error', `🔴 Connection closed (Code: ${code || 'N/A'})`);
+        logEvent('error', `[OFFLINE] Closed (${code || 'N/A'}).`);
 
         if (code !== DisconnectReason.loggedOut) {
           setTimeout(() => connectWhatsApp(pendingPhone), 7000);
         } else {
           pendingPhone = null;
           if (fs.existsSync(SESSION_DIR)) fs.rmSync(SESSION_DIR, { recursive: true, force: true });
-          logEvent('info', '🚪 Session logged out.');
+          logEvent('info', '[SESSION] Logged out.');
         }
       }
     });
   } catch (err) {
     isConnecting = false;
-    logEvent('error', `⚠️ Socket error: ${err.message}`);
+    logEvent('error', `[SOCKET ERROR] ${err.message}`);
     setTimeout(() => connectWhatsApp(pendingPhone), 7000);
   }
 }
@@ -322,9 +478,9 @@ io.on('connection', (socket) => {
   socket.on('pair_bot', async ({ phone }) => {
     const clean = normalizeNum(phone);
     if (!clean || clean.length < 10) {
-      return logEvent('error', '⚠️ Valid WhatsApp number daalo.');
+      return logEvent('error', '[ERROR] Enter valid WhatsApp number.');
     }
-    logEvent('info', `⏳ Generating pairing code for +${clean}...`);
+    logEvent('info', `[PAIRING] Generating code for +${clean}...`);
     await connectWhatsApp(clean);
   });
 
@@ -337,52 +493,58 @@ io.on('connection', (socket) => {
 
     pendingPhone = null;
     if (sock) {
-      try { await sock.logout(); } catch {}
+      try {
+        await sock.logout();
+      } catch {}
       sock = null;
     }
     if (fs.existsSync(SESSION_DIR)) fs.rmSync(SESSION_DIR, { recursive: true, force: true });
     appState.status = 'Offline';
     appState.connectedNumber = 'Not Connected';
     broadcastState();
-    logEvent('info', '🛑 Logged out & cleared session.');
+    logEvent('info', '[LOGOUT] Logged out.');
   });
 
   socket.on('upload_lines', ({ lines }) => {
     if (!Array.isArray(lines) || !lines.length) {
-      return logEvent('error', '⚠️ File empty hai.');
+      return logEvent('error', '[ERROR] File is empty.');
     }
-    savedLines = lines.map(l => String(l).trim()).filter(Boolean);
+    savedLines = lines.map((l) => String(l).trim()).filter(Boolean);
     saveStateToDisk();
     broadcastState();
-    logEvent('success', `✅ ${savedLines.length} lines saved & ready.`);
+    logEvent('success', `[LINES] ${savedLines.length} lines loaded.`);
   });
 
-  socket.on('start_gc_loop', async ({ gcTarget, tagNumber, delayMs, lines }) => {
+  socket.on('start_gc_loop', async ({ gcTarget, tagNumbers, delayMs, lines }) => {
     if (Array.isArray(lines) && lines.length) {
-      savedLines = lines.map(l => String(l).trim()).filter(Boolean);
+      savedLines = lines.map((l) => String(l).trim()).filter(Boolean);
     }
     if (!savedLines.length) {
-      return logEvent('error', '⚠️ Pehle .txt file upload karo.');
+      return logEvent('error', '[ERROR] Upload .txt file first.');
     }
     if (!sock || appState.status !== 'Online') {
-      return logEvent('error', '⚠️ Pehle WhatsApp number pair karke Online lao.');
+      return logEvent('error', '[ERROR] Pair WhatsApp first.');
     }
 
-    const resolvedJid = await resolveGroupJid(gcTarget);
+    const rawTarget = String(gcTarget || '').trim();
+    const resolvedJid = await resolveGroupJid(rawTarget);
     if (!resolvedJid) {
-      return logEvent('error', '❌ Invalid Group Link ya Group JID.');
+      return logEvent('error', '[ERROR] Invalid Group Link or JID.');
     }
+
+    const parsedTags = Array.isArray(tagNumbers) ? tagNumbers : parseQuoteList(tagNumbers);
+    const cleanTags = parsedTags.map(normalizeNum).filter((n) => n.length >= 7);
 
     if (gcJob?.timer) clearInterval(gcJob.timer);
     const customMs = parseCustomDelayMs(delayMs, 5000);
 
     gcJob = {
       active: true,
-      rawTarget: gcTarget,
+      rawTarget,
       groupJid: resolvedJid,
-      tagNumber: normalizeNum(tagNumber),
+      tagNumbers: cleanTags,
       delayMs: customMs,
-      index: 0,
+      lineIndex: 0,
       timer: null,
       busy: false
     };
@@ -390,7 +552,7 @@ io.on('connection', (socket) => {
     saveStateToDisk();
     broadcastState();
     runGcInterval();
-    logEvent('success', `🚀 GC Loop LOCKED & STARTED (${resolvedJid}) • Custom Delay: ${customMs}ms`);
+    logEvent('success', `[GC START] ${resolvedJid} | Tags: ${cleanTags.length} | Delay: ${customMs}ms`);
   });
 
   socket.on('update_gc_delay', ({ delayMs }) => {
@@ -400,9 +562,9 @@ io.on('connection', (socket) => {
       gcJob.delayMs = customMs;
       saveStateToDisk();
       runGcInterval();
-      logEvent('success', `⚡ GC Custom Delay updated live to ${customMs}ms`);
+      logEvent('success', `[GC DELAY] ${customMs}ms`);
     } else {
-      logEvent('info', `⚡ GC Custom Delay set to ${customMs}ms`);
+      logEvent('info', `[GC DELAY] ${customMs}ms`);
     }
     broadcastState();
   });
@@ -412,33 +574,37 @@ io.on('connection', (socket) => {
     gcJob = null;
     saveStateToDisk();
     broadcastState();
-    logEvent('info', '🛑 GC Loop stopped & link removed.');
+    logEvent('info', '[GC STOP] Stopped & cleared.');
   });
 
-  socket.on('start_dm_loop', ({ dmNumber, delayMs, lines }) => {
+  socket.on('start_dm_loop', ({ dmNumbers, delayMs, lines }) => {
     if (Array.isArray(lines) && lines.length) {
-      savedLines = lines.map(l => String(l).trim()).filter(Boolean);
+      savedLines = lines.map((l) => String(l).trim()).filter(Boolean);
     }
     if (!savedLines.length) {
-      return logEvent('error', '⚠️ Pehle .txt file upload karo.');
+      return logEvent('error', '[ERROR] Upload .txt file first.');
     }
     if (!sock || appState.status !== 'Online') {
-      return logEvent('error', '⚠️ Pehle WhatsApp number pair karke Online lao.');
+      return logEvent('error', '[ERROR] Pair WhatsApp first.');
     }
 
-    const digits = normalizeNum(dmNumber);
-    if (!digits || digits.length < 10) {
-      return logEvent('error', '⚠️ Valid DM target number daalo.');
+    const parsedNums = Array.isArray(dmNumbers) ? dmNumbers : parseQuoteList(dmNumbers);
+    const cleanNumbers = parsedNums.map(normalizeNum).filter((n) => n.length >= 7);
+
+    if (!cleanNumbers.length) {
+      return logEvent('error', '[ERROR] Enter valid DM number(s).');
     }
 
+    const dmJids = cleanNumbers.map((n) => `${n}@s.whatsapp.net`);
     if (dmJob?.timer) clearInterval(dmJob.timer);
     const customMs = parseCustomDelayMs(delayMs, 5000);
 
     dmJob = {
       active: true,
-      dmJid: `${digits}@s.whatsapp.net`,
+      dmJids,
       delayMs: customMs,
-      index: 0,
+      lineIndex: 0,
+      targetIndex: 0,
       timer: null,
       busy: false
     };
@@ -446,7 +612,7 @@ io.on('connection', (socket) => {
     saveStateToDisk();
     broadcastState();
     runDmInterval();
-    logEvent('success', `🚀 DM Loop STARTED (+${digits}) • Custom Delay: ${customMs}ms`);
+    logEvent('success', `[DM START] ${dmJids.length} target(s) | Delay: ${customMs}ms`);
   });
 
   socket.on('update_dm_delay', ({ delayMs }) => {
@@ -456,9 +622,9 @@ io.on('connection', (socket) => {
       dmJob.delayMs = customMs;
       saveStateToDisk();
       runDmInterval();
-      logEvent('success', `⚡ DM Custom Delay updated live to ${customMs}ms`);
+      logEvent('success', `[DM DELAY] ${customMs}ms`);
     } else {
-      logEvent('info', `⚡ DM Custom Delay set to ${customMs}ms`);
+      logEvent('info', `[DM DELAY] ${customMs}ms`);
     }
     broadcastState();
   });
@@ -468,7 +634,7 @@ io.on('connection', (socket) => {
     dmJob = null;
     saveStateToDisk();
     broadcastState();
-    logEvent('info', '🛑 DM Loop stopped.');
+    logEvent('info', '[DM STOP] Stopped.');
   });
 });
 
@@ -477,11 +643,12 @@ if (fs.existsSync(path.join(SESSION_DIR, 'creds.json'))) {
 }
 
 setInterval(() => {
-  const url = process.env.RENDER_EXTERNAL_URL || `http://127.0.0.1:${process.env.PORT || 3000}`;
+  const url =
+    process.env.RENDER_EXTERNAL_URL || `http://127.0.0.1:${process.env.PORT || 3000}`;
   fetch(`${url}/health`).catch(() => {});
 }, 5 * 60 * 1000);
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
-  console.log(`🔥 LEVI Line Engine running on port ${PORT}`);
+  console.log(`LEVI Empire Engine running on port ${PORT}`);
 });
